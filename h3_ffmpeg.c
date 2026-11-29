@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,6 +23,15 @@ static const char *ffmpeg_program(void) {
 static const char *ffprobe_program(void) {
     const char *override = getenv("H3_FFPROBE");
     return override && *override ? override : "ffprobe";
+}
+
+/* An output path ending in .mkv is written losslessly: FFV1 (intra-only, the
+ * rgb24 frames exactly, stored as RGB) and the generated float PCM as
+ * pcm_f32le, both bit-exact after decoding. Any other path gets the playable
+ * H.264 yuv420p CRF 18 + AAC 192 kbit/s MP4 as before. */
+static int lossless_output(const char *path) {
+    size_t length = strlen(path);
+    return length >= 4 && strcasecmp(path + length - 4, ".mkv") == 0;
 }
 
 static void fail(char *error, size_t error_size, const char *format, ...) {
@@ -528,7 +538,7 @@ int h3_ffmpeg_write_rgb24(const char *path, const uint8_t *frames,
     char size[64], rate[32];
     snprintf(size, sizeof(size), "%dx%d", width, height);
     snprintf(rate, sizeof(rate), "%d", fps);
-    char *arguments[] = {
+    char *lossy[] = {
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo", "-pixel_format", "rgb24",
         "-video_size", size, "-framerate", rate,
@@ -536,6 +546,14 @@ int h3_ffmpeg_write_rgb24(const char *path, const uint8_t *frames,
         "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
         "-movflags", "+faststart", (char *)path, NULL
     };
+    char *lossless[] = {
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-video_size", size, "-framerate", rate,
+        "-i", "pipe:0", "-an", "-c:v", "ffv1", "-level", "3", "-g", "1",
+        "-slices", "24", "-slicecrc", "1", (char *)path, NULL
+    };
+    char **arguments = lossless_output(path) ? lossless : lossy;
     posix_spawn_file_actions_t actions;
     int code = posix_spawn_file_actions_init(&actions);
     if (!code) code = posix_spawn_file_actions_adddup2(&actions, stream[0], STDIN_FILENO);
@@ -664,7 +682,7 @@ int h3_ffmpeg_write_av_rgb24_f32(const char *path, const uint8_t *frames,
     snprintf(audio_rate, sizeof(audio_rate), "%d", sample_rate);
     snprintf(audio_channels, sizeof(audio_channels), "%d", channels);
     snprintf(audio_input, sizeof(audio_input), "pipe:%d", audio_target);
-    char *arguments[] = {
+    char *lossy[] = {
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo", "-pixel_format", "rgb24",
         "-video_size", size, "-framerate", rate,
@@ -676,6 +694,18 @@ int h3_ffmpeg_write_av_rgb24_f32(const char *path, const uint8_t *frames,
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart", (char *)path, NULL
     };
+    char *lossless[] = {
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-video_size", size, "-framerate", rate,
+        "-i", "pipe:0",
+        "-f", "f32le", "-ar", audio_rate, "-ac", audio_channels,
+        "-i", audio_input,
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "24",
+        "-slicecrc", "1", "-c:a", "pcm_f32le", (char *)path, NULL
+    };
+    char **arguments = lossless_output(path) ? lossless : lossy;
     posix_spawn_file_actions_t actions;
     int code = posix_spawn_file_actions_init(&actions);
     if (!code) code = posix_spawn_file_actions_adddup2(
